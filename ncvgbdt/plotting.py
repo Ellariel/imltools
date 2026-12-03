@@ -36,7 +36,8 @@ from .fitting import get_interaction_effects
 from .fitting import get_shap_effects
 from .fitting import get_shap_values
 
-from .format import format_p, format_r, get_stars
+from .format import format_p as default_format_p
+from .format import format_r, get_stars
 
 
 PLOT_TYPES = (
@@ -67,20 +68,82 @@ PLOT_KWARGS_KINDS = (
 FIG_FORMATS = ("png", "svg", "pdf")
 
 
-class _Figures:
-    """Collects the figures of one :func:`make_figures` call."""
+TEXT_FIELDS = ("title", "subtitle", "xlabel", "ylabel")
+FONTSIZE_KEYS = ("title", "subtitle", "label", "tick", "annotation")
+_SUBTITLE_GID = "ncvgbdt_subtitle"
 
-    def __init__(self, figsize=None, plot_kwargs=None):
+
+class _SafeDict(dict):
+    """Placeholders without a value stay as written."""
+
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def _safe_format(text, context):
+    """Fill ``{placeholders}`` in ``text``; leave unknown ones and bad syntax alone."""
+    text = str(text)
+    try:
+        return text.format_map(_SafeDict(context))
+    except (KeyError, AttributeError, IndexError, ValueError):
+        return text
+
+
+class _Figures:
+    """
+    Collects the finished figures of one :func:`make_figures` call, applies
+    the text options (titles, axis labels, font sizes) to each and formats
+    the p values the figures print.
+    """
+
+    def __init__(
+        self,
+        figsize=None,
+        plot_kwargs=None,
+        *,
+        format_p=None,
+        texts=None,
+        fontsizes=None,
+        target=None,
+        analysis=None,
+    ):
         self.figures = {}
         self.figsize = figsize
         self.plot_kwargs = plot_kwargs or {}
+        self.format_p = format_p
+        self.texts = texts or {}
+        self.fontsizes = fontsizes or {}
+        self.target = target
+        self.analysis = analysis
 
     def kwargs(self, kind):
         """Keyword arguments the user gave for a figure kind (a copy)."""
         return dict(self.plot_kwargs.get(kind, {}))
 
-    def add(self, name, plot_type, fig, ax):
-        """Register a finished figure under ``name``."""
+    def fmt_p(self, p, **default_kwargs):
+        """
+        Format a p value: with the user's ``format_p`` if given, else the
+        default formatter (with ``default_kwargs``).
+        """
+        if self.format_p is None:
+            return default_format_p(p, **default_kwargs)
+        try:
+            p = float(p)
+        except (TypeError, ValueError):
+            pass
+        text = self.format_p(p)
+        if not isinstance(text, str):
+            raise TypeError(
+                f"format_p must return a string, got {type(text).__name__} for p={p!r}."
+            )
+        return text
+
+    def add(self, name, plot_type, fig, ax, **context):
+        """
+        Register a finished figure under ``name``. ``context`` (feature,
+        feature_a, feature_b, class_label) fills the placeholders of the text
+        options.
+        """
         if name in self.figures:
             raise ValueError(f"Duplicate figure name {name!r}.")
         size = self.figsize
@@ -88,7 +151,187 @@ class _Figures:
             size = size.get(plot_type)
         if size is not None:
             fig.set_size_inches(*size)
+        self._style(name, plot_type, fig, ax, context)
         self.figures[name] = (fig, ax)
+
+    def _style(self, name, plot_type, fig, ax, context):
+        """Apply ``texts`` and ``fontsizes`` to a finished figure."""
+        kind = name.split(":", 1)[0]
+        spec = {}
+        for key in ("*", plot_type, kind, name):  # the most specific key wins
+            spec.update({k: v for k, v in self.texts.get(key, {}).items() if v is not None})
+        fs = self.fontsizes
+        if not spec and not fs:
+            return
+        axes = list(np.ravel(ax)) if isinstance(ax, np.ndarray) else [ax]
+        values = {"target": self.target, "analysis": self.analysis}
+        values.update({
+            "feature": context.get("feature"),
+            "feature_a": context.get("feature_a"),
+            "feature_b": context.get("feature_b"),
+            "class": context.get("class_label"),
+        })
+        values = {k: v for k, v in values.items() if v is not None}
+
+        def fmt(text):
+            return _safe_format(text, values)
+
+        # sizes of what is already drawn
+        for a in fig.axes:
+            if "label" in fs:
+                a.xaxis.label.set_fontsize(fs["label"])
+                a.yaxis.label.set_fontsize(fs["label"])
+            if "tick" in fs:
+                a.tick_params(labelsize=fs["tick"])
+            if "annotation" in fs:
+                for t in a.texts:
+                    if t.get_gid() != _SUBTITLE_GID:
+                        t.set_fontsize(fs["annotation"])
+        # axis labels: x on the bottom axes, y on every axes
+        label_kw = {"fontsize": fs["label"]} if "label" in fs else {}
+        if "xlabel" in spec:
+            axes[-1].set_xlabel(fmt(spec["xlabel"]), **label_kw)
+        if "ylabel" in spec:
+            for a in axes:
+                a.set_ylabel(fmt(spec["ylabel"]), **label_kw)
+        # title and subtitle on the top axes
+        if {"title", "subtitle"} & (set(spec) | set(fs)):
+            self._set_title(axes[0], spec, fs, fmt)
+
+    @staticmethod
+    def _set_title(ax, spec, fs, fmt):
+        """
+        Title = first line of the current title, subtitle = the rest; either
+        can be replaced. The subtitle is a separate text above the axes so
+        that it can have its own size.
+        """
+        base_size = ax.title.get_fontsize()
+        first, _, rest = ax.get_title().partition("\n")
+        title = fmt(spec["title"]) if "title" in spec else first
+        sub = fmt(spec["subtitle"]) if "subtitle" in spec else rest
+        title_size = fs.get("title", base_size)
+        sub_size = fs.get("subtitle", base_size)
+        ax.set_title("")
+        if sub:
+            pad = 6 + (sub.count("\n") + 1) * sub_size * 1.25
+            ax.set_title(title, fontsize=title_size, pad=pad)
+            ax.annotate(
+                sub,
+                xy=(0.5, 1.0),
+                xycoords="axes fraction",
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=sub_size,
+                gid=_SUBTITLE_GID,
+            )
+        else:
+            ax.set_title(title, fontsize=title_size)
+
+
+def _orig(task, label):
+    """Original predictor name of a (possibly relabelled) predictor name."""
+    return task.get("LABEL_TO_NAME", {}).get(label, label)
+
+
+def _class_label(task, c_class):
+    """Class label of a per-class figure (None if the figure is not per class)."""
+    if task.get("CLASS_LABEL") is not None:
+        return task["CLASS_LABEL"]
+    if (
+        c_class is not None
+        and not task["SHAP_INTERACTIONS"]
+        and task["OBJECTIVE"] in ("binary", "multiclass")
+    ):
+        names = task.get("CLASS_LABELS")
+        return c_class if names is None else names[c_class]
+    return None
+
+
+def _check_texts(texts):
+    """Validate ``texts``; return it as dict."""
+    if texts is None:
+        return {}
+    if not isinstance(texts, dict):
+        raise ValueError("texts must be a dict.")
+    allowed = ("*",) + PLOT_TYPES + PLOT_KWARGS_KINDS
+    for key, spec in texts.items():
+        if not isinstance(key, str) or not (
+            key in allowed or key.split(":", 1)[0] in PLOT_KWARGS_KINDS
+        ):
+            raise ValueError(
+                f"texts key {key!r} is invalid: use '*', a plot type, a figure kind "
+                f"({', '.join(PLOT_KWARGS_KINDS)}) or a figure name."
+            )
+        if not isinstance(spec, dict) or set(spec) - set(TEXT_FIELDS):
+            raise ValueError(
+                f"texts[{key!r}] must be a dict with keys from {TEXT_FIELDS}."
+            )
+        bad = [k for k, v in spec.items() if v is not None and not isinstance(v, str)]
+        if bad:
+            raise ValueError(f"texts[{key!r}] values must be strings or None: {bad}.")
+    return texts
+
+
+def _check_fontsizes(fontsizes):
+    """Validate ``fontsizes``; return it as dict."""
+    if fontsizes is None:
+        return {}
+    if not isinstance(fontsizes, dict) or set(fontsizes) - set(FONTSIZE_KEYS):
+        raise ValueError(f"fontsizes must be a dict with keys from {FONTSIZE_KEYS}.")
+    for key, size in fontsizes.items():
+        if isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0:
+            raise ValueError(f"fontsizes[{key!r}] must be a positive number, got {size!r}.")
+    return fontsizes
+
+
+def _check_labels(labels, names):
+    """Validate ``labels`` (predictor name -> label); return it as dict."""
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        raise ValueError("labels must be a dict {predictor name: label}.")
+    unknown = [k for k in labels if k not in names]
+    if unknown:
+        raise ValueError(f"labels has unknown predictors {unknown}; predictors: {list(names)}.")
+    labels = {k: str(v) for k, v in labels.items()}
+    shown = [labels.get(n, n) for n in names]
+    if len(set(shown)) != len(shown):
+        dup = sorted({x for x in shown if shown.count(x) > 1})
+        raise ValueError(f"labels make predictor names ambiguous: {dup} appear more than once.")
+    return labels
+
+
+def _check_format_p(format_p):
+    if format_p is not None and not callable(format_p):
+        raise ValueError("format_p must be None or a callable p -> str.")
+
+
+def _apply_labels(task, results, labels):
+    """
+    Views of ``task`` and ``results`` in which the predictors carry their
+    display labels (the original names stay in ``LABEL_TO_NAME``).
+    """
+    task = dict(task)
+    names = list(task["x_names"])
+    task["x_names"] = [labels.get(n, n) for n in names]
+    task["LABELS"] = dict(labels)
+    task["LABEL_TO_NAME"] = {labels.get(n, n): n for n in names}
+
+    def relabel(e):
+        return Explanation(
+            e.values,
+            base_values=e.base_values,
+            data=e.data,
+            feature_names=[labels.get(n, n) for n in e.feature_names],
+            compute_time=e.compute_time,
+        )
+
+    results = dict(results)
+    for key in ("explainations", "explainations_sh"):
+        results[key] = [relabel(e) for e in results[key]]
+    return task, results
 
 
 def _call(fn, user, *args, **defaults):
@@ -316,7 +559,7 @@ def print_regression_scatter(task, results, figs):
             + r"$\pm$"
             + "{:.2f}|med:{:.2f}|{}"
         ).format(
-            np.mean(mae_sh), np.std(mae_sh), np.median(mae_sh), format_p(pval_mae)
+            np.mean(mae_sh), np.std(mae_sh), np.median(mae_sh), figs.fmt_p(pval_mae)
         ),
         transform=ax.transAxes,
         fontsize=8,
@@ -353,7 +596,7 @@ def print_regression_scatter(task, results, figs):
             + "std:{:.3f}"
             + r"$\pm$"
             + "{:.3f}|med:{:.3f}|{}"
-        ).format(np.mean(r2_sh), np.std(r2_sh), np.median(r2_sh), format_p(pval_r2)),
+        ).format(np.mean(r2_sh), np.std(r2_sh), np.median(r2_sh), figs.fmt_p(pval_r2)),
         transform=ax.transAxes,
         fontsize=8,
     )
@@ -605,7 +848,7 @@ def print_classification_confusion(task, results, figs):
         np.mean(acc_sh) * 100,
         np.std(acc_sh) * 100,
         np.median(acc_sh) * 100,
-        format_p(pval_acc),
+        figs.fmt_p(pval_acc),
     )
     # Set title
     plt.title(title_str, fontsize=10)
@@ -853,7 +1096,7 @@ def print_shap_effects(task, results, figs):
                 + "|"
                 +
                 #'p '+str(pval_se[c_pred]))
-                format_p(pval_se[c_pred])
+                figs.fmt_p(pval_se[c_pred])
             )
             # Add values to plot
             ax.text(c_val, i, txt_str, color="k", va="center", fontsize=8)
@@ -863,7 +1106,7 @@ def print_shap_effects(task, results, figs):
 
         # Save plot -----------------------------------------------------------
         # Make save path
-        figs.add(_name(task, "shap_effects", c_class), "shap_effects", fig, ax)
+        figs.add(_name(task, "shap_effects", c_class), "shap_effects", fig, ax, class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1015,7 +1258,7 @@ def print_shap_effects_distribution(task, results, figs):
 
         # Save plots and results ----------------------------------------------
         # Make save path
-        figs.add(_name(task, "shap_effects_distribution", c_class), "shap_effects_distribution", fig, ax)
+        figs.add(_name(task, "shap_effects_distribution", c_class), "shap_effects_distribution", fig, ax, class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1130,7 +1373,7 @@ def print_shap_values(task, results, figs):
 
         # Save plot -----------------------------------------------------------
         # Make save path
-        figs.add(_name(task, "shap_values", c_class), "shap_values", fig, ax)
+        figs.add(_name(task, "shap_values", c_class), "shap_values", fig, ax, class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1239,7 +1482,7 @@ def print_shap_dependences(task, results, figs):
 
             # Save plot -------------------------------------------------------
             # Make save path
-            figs.add(_name(task, f"dependence:{c_pred}", c_class), "dependence", fig, ax)
+            figs.add(_name(task, f"dependence:{_orig(task, c_pred)}", c_class), "dependence", fig, ax, feature=c_pred, class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1337,9 +1580,7 @@ def print_shap_effects_interactions(task, results, figs):
             interaction_labels_df.iloc[x, y] = (
                 str(np.around(shap_effects_inter_df.iloc[x, y], decimals=2))
                 + "\n"
-                + "p"
-                + " "
-                + str(np.around(pval[x, y], decimals=3))
+                + figs.fmt_p(pval[x, y])
             )
         # Index labels dataframe
         interaction_labels_df.index = shap_effects_inter_df.index
@@ -1432,7 +1673,7 @@ def print_shap_effects_interactions(task, results, figs):
 
         # Save plot -----------------------------------------------------------
         # Make save path
-        figs.add(_name(task, "interaction_effects", c_class), "interaction_effects", fig, ax)
+        figs.add(_name(task, "interaction_effects", c_class), "interaction_effects", fig, ax, class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1554,7 +1795,7 @@ def print_shap_interaction_values(task, results, figs):
 
             # Save plot -------------------------------------------------------
             # Make save path
-            figs.add(_name(task, f"interaction_values:{ind[0]}:{ind[1]}", c_class), "interaction_values", fig, ax)
+            figs.add(_name(task, f"interaction_values:{_orig(task, ind[0])}:{_orig(task, ind[1])}", c_class), "interaction_values", fig, ax, feature_a=ind[0], feature_b=ind[1], class_label=_class_label(task, c_class))
 
     # Return None -------------------------------------------------------------
     return fig
@@ -1602,6 +1843,8 @@ def ilm_shap_values_graph(
     user = figs.kwargs("shap_values")
     title = user.pop("title", title)
     exclude = user.pop("exclude", exclude) or []
+    # excluded predictors are given by their original names
+    exclude = [task.get("LABELS", {}).get(e, e) for e in exclude]
     rename_dict = user.pop("rename_dict", rename_dict) or {}
     stars = user.pop("stars", stars)
     beeswarm_kwargs = user
@@ -1676,7 +1919,7 @@ def ilm_shap_values_graph(
                 c_pred
                 + "  "
                 + f"{c_val:6<.2f}"
-                + f"{', ' + format_p(pval_se[c_pred]) if not stars else get_stars(pval_se[c_pred])}"
+                + f"{', ' + figs.fmt_p(pval_se[c_pred]) if not stars else get_stars(pval_se[c_pred])}"
             )
             extra_x_names[c_pred] = txt_str
         for i, f in enumerate(shap_explainations.feature_names):
@@ -1742,7 +1985,7 @@ def ilm_shap_values_graph(
             metrics_str = (
                 f"R²pred={format_r(np.mean(r2))}"
                 + r"±"
-                + f"{format_p(np.std(r2), use_letter=False, keep_spaces=False, no_equals=True)}, {format_p(pval_r2, keep_spaces=False)}"
+                + f"{default_format_p(np.std(r2), use_letter=False, keep_spaces=False, no_equals=True)}, {figs.fmt_p(pval_r2, keep_spaces=False)}"
             )
         else:
             metrics_str = "Acc.="
@@ -1767,7 +2010,7 @@ def ilm_shap_values_graph(
         y_bottom, y_top = plt.ylim()
         # for i, (c_pred, c_val) in enumerate(shap_effects_se_mean_sort.items()):
         # Make test string
-        #    txt_str = (str(np.around(c_val, decimals=2))+', '+format_p(pval_se[c_pred])) #get_stars(pval_se[c_pred])
+        #    txt_str = (str(np.around(c_val, decimals=2))+', '+figs.fmt_p(pval_se[c_pred])) #get_stars(pval_se[c_pred])
         # Add values to plot
         #    ax.text(x_left-.15, i-.05, txt_str, color='k', va='center', fontsize=9) #c_val
         # Get x limits
@@ -1800,7 +2043,7 @@ def ilm_shap_values_graph(
 
         # Save plot -----------------------------------------------------------
         # Make save path
-        figs.add(_name(task, "shap_values", c_class), "shap_values", fig, ax)
+        figs.add(_name(task, "shap_values", c_class), "shap_values", fig, ax, class_label=_class_label(task, c_class))
     # Return None -------------------------------------------------------------
     return fig
 
@@ -1912,6 +2155,10 @@ def make_figures(
     classes=None,
     shap_values_style="beeswarm",
     multiple_comparison_correction=None,
+    texts=None,
+    fontsizes=None,
+    labels=None,
+    format_p=None,
 ):
     """
     Draw figures of a fitted estimator and return them for further editing.
@@ -1987,6 +2234,37 @@ def make_figures(
         matrix). The same p values are available as columns of
         ``effect_sizes_`` and ``interaction_effects_`` of the estimator.
 
+    texts : dict or None, default None
+        Replace titles and axis labels. Keys: ``'*'`` (all figures), a plot
+        type (``'fit'``, ``'shap_effects'``, ...), a figure kind (the keys of
+        ``plot_kwargs``, e.g. ``'fit_scatter'``) or an exact figure name
+        (e.g. ``'dependence:trust'``); the most specific key wins. Values:
+        dicts with ``'title'``, ``'subtitle'``, ``'xlabel'``, ``'ylabel'``.
+        ``None`` keeps the default text, ``''`` removes it. Strings may
+        contain the placeholders ``{feature}``, ``{feature_a}``,
+        ``{feature_b}``, ``{class}``, ``{target}`` and ``{analysis}``
+        (unknown placeholders stay as written), e.g.
+        ``{'dependence': {'title': 'Effect of {feature}'}}``. The default
+        title is the first line of the title a figure has, the default
+        subtitle the rest. With several axes the title goes on the top axes,
+        ``xlabel`` on the bottom axes and ``ylabel`` on every axes.
+    fontsizes : dict or None, default None
+        Font sizes in points, keys ``'title'``, ``'subtitle'``, ``'label'``
+        (axis labels), ``'tick'`` (tick labels) and ``'annotation'`` (text
+        inside the plot, e.g. p values). Keys not given keep the default.
+    labels : dict or None, default None
+        Display labels for predictors, ``{'wt': 'Weight (1000 lbs)'}``. They
+        replace the names everywhere in the figures, also in titles and in
+        the sizing of the figures. The keys of the returned dict keep the
+        original names. Unknown predictors and labels that make two
+        predictors identical raise an error. (The ``exclude`` and
+        ``rename_dict`` options of ``shap_values_style='graph'`` use the
+        original names and the labels, respectively.)
+    format_p : callable or None, default None
+        ``format_p(p) -> str`` used for every p value a figure prints, with
+        ``p`` a float (NaN for a single train-test split). Default:
+        :func:`ncvgbdt.format.format_p`.
+
     Returns
     -------
     dict
@@ -2042,24 +2320,38 @@ def make_figures(
                 f"{PLOT_KWARGS_KINDS} and values dicts."
             )
     _check_correction(multiple_comparison_correction)
+    texts = _check_texts(texts)
+    fontsizes = _check_fontsizes(fontsizes)
+    labels = _check_labels(labels, task["x_names"])
+    _check_format_p(format_p)
     if shap_values_style not in ("beeswarm", "graph"):
         raise ValueError("shap_values_style must be 'beeswarm' or 'graph'.")
     _check_format(fig_format, dpi)
-    labels = list(model.classes_) if hasattr(model, "classes_") else None
+    class_labels = list(model.classes_) if hasattr(model, "classes_") else None
     if classes is not None:
-        if labels is None:
+        if class_labels is None:
             raise ValueError("classes can only be used for classification.")
-        unknown = [c for c in classes if c not in labels]
+        unknown = [c for c in classes if c not in class_labels]
         if unknown:
-            raise ValueError(f"Unknown classes {unknown}; the classes are {labels}.")
-    select = None if classes is None else [labels.index(c) for c in classes]
+            raise ValueError(f"Unknown classes {unknown}; the classes are {class_labels}.")
+    select = None if classes is None else [class_labels.index(c) for c in classes]
 
     # Task for the figure functions -------------------------------------------------
     task["MCC"] = _check_correction(multiple_comparison_correction)
-    task["CLASS_LABELS"] = labels
+    task["CLASS_LABELS"] = class_labels
     task["CLASS_SELECT"] = select
     results = model.results_
-    figs = _Figures(figsize, plot_kwargs)
+    if labels:
+        task, results = _apply_labels(task, results, labels)
+    figs = _Figures(
+        figsize,
+        plot_kwargs,
+        format_p=format_p,
+        texts=texts,
+        fontsizes=fontsizes,
+        target=task["y_name"][0],
+        analysis=task["ANALYSIS_NAME"],
+    )
 
     # Draw ----------------------------------------------------------------------
     if "parameters" in types:
@@ -2076,7 +2368,7 @@ def make_figures(
         # Interaction values exist per class. The interaction figures expect
         # one (rows x features x features) array, so draw the SHAP figures
         # for every class separately, like for a binary target.
-        for i_class, label in enumerate(labels):
+        for i_class, label in enumerate(class_labels):
             if select is not None and i_class not in select:
                 continue
             task_c = dict(
@@ -2084,6 +2376,7 @@ def make_figures(
                 OBJECTIVE="binary",
                 y_name=[f"{task['y_name'][0]}_class_{label}"],
                 NAME_SUFFIX=f":class_{label}",
+                CLASS_LABEL=label,
             )
             _shap_figures(
                 task_c, _class_results(results, i_class), figs, shap_types,

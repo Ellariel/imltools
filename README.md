@@ -162,6 +162,50 @@ make_figures(
   `plot_type="all"` can create dozens. Close them with `plt.close("all")`. In a
   notebook the inline backend shows every returned figure at the end of the cell.
 
+**Titles, names, sizes and p-value text.** One call can draw dozens of figures, so text
+options are *scoped* instead of being single `title=` / `xlabel=` arguments:
+
+```python
+make_figures(
+    model,
+    plot_type=["shap_effects", "dependence"],
+    labels={"wt": "Weight (1000 lbs)", "vs": "Engine shape"},      # predictor names
+    texts={
+        "*": {"subtitle": "mtcars, n = 32"},                          # every figure
+        "dependence": {"title": "Effect of {feature} on {target}",    # one kind
+                       "xlabel": "{feature}"},
+        "dependence:wt": {"title": "The weight effect"},              # one figure
+        "shap_effects": {"title": "Predictor importance"},
+    },
+    fontsizes={"title": 13, "subtitle": 9, "label": 10, "tick": 9, "annotation": 8},
+    format_p=lambda p: "p < .05" if p < 0.05 else "n.s.",             # p values in figures
+)
+```
+
+- **`texts`**: keys are `"*"` (all figures), a plot type (`"fit"`, `"shap_effects"`, ...), a
+  figure kind (the keys of `plot_kwargs`, e.g. `"fit_scatter"`) or an exact figure
+  name (`"dependence:wt"`); the most specific key wins, field by field. Fields:
+  `title`, `subtitle`, `xlabel`, `ylabel`. `None` keeps the default text and `""`
+  removes it. Strings may contain `{feature}`, `{feature_a}`, `{feature_b}`,
+  `{class}`, `{target}` and `{analysis}` (unknown placeholders stay as written), so one
+  string serves a whole family of figures. The default title is the first line of the
+  title a figure has and the default subtitle the rest, so replacing one keeps the
+  other. For figures with several axes the title goes on the top axes, `xlabel` on the
+  bottom axes and `ylabel` on every axes.
+- **`fontsizes`**: `title`, `subtitle`, `label` (axis labels), `tick` (tick labels) and
+  `annotation` (text inside the plot, e.g. p values); sizes that are not given keep
+  their defaults.
+- **`labels`** replaces predictor names everywhere in the figures (tick labels,
+  annotations, titles, SHAP plots) and in the sizing of the figures. The keys of the
+  returned dict keep the original names, so `figs["dependence:wt"]` still works.
+  Unknown predictors, or labels that make two predictors identical, raise an error.
+- **`format_p`** is called as `format_p(p) -> str` for every p value a figure prints (the
+  effect bars, the predicted-vs-true and violin plots, the interaction matrix and the
+  alternative SHAP graph); `p` is a float and NaN for a single train-test split. The
+  default is `ncvgbdt.format.format_p`. The interaction matrix used to print its own
+  `p 0.016`; it now uses the same formatter as the other figures.
+- Anything beyond this can still be changed on the returned figures.
+
 ## Method in brief
 
 1. **Outer loop** (`evaluation='CV'`): `n_rep_outer_cv` repetitions of 5-fold

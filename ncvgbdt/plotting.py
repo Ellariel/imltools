@@ -18,9 +18,11 @@ import re
 from itertools import permutations
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import is_color_like, to_rgba
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from scipy.stats import t as t_dist
 from shap import Explanation
 from shap import dependence_plot
 from shap.plots import beeswarm
@@ -35,6 +37,7 @@ from .fitting import effect_pvalues
 from .fitting import get_interaction_effects
 from .fitting import get_shap_effects
 from .fitting import get_shap_values
+from .fitting import main_shap_values
 
 from .format import format_p as default_format_p
 from .format import format_r, get_stars
@@ -42,6 +45,7 @@ from .format import format_r, get_stars
 
 PLOT_TYPES = (
     "fit",
+    "summary",
     "shap_effects",
     "shap_effects_distribution",
     "shap_values",
@@ -50,7 +54,13 @@ PLOT_TYPES = (
     "interaction_values",
     "parameters",
 )
-DEFAULT_PLOT_TYPES = ("fit", "shap_effects", "shap_effects_distribution", "shap_values")
+DEFAULT_PLOT_TYPES = (
+    "fit",
+    "summary",
+    "shap_effects",
+    "shap_effects_distribution",
+    "shap_values",
+)
 INTERACTION_PLOT_TYPES = ("interaction_effects", "interaction_values")
 # Figure kinds whose drawing call accepts keyword arguments from ``plot_kwargs``
 PLOT_KWARGS_KINDS = (
@@ -59,6 +69,7 @@ PLOT_KWARGS_KINDS = (
     "fit_confusion",
     "shap_effects",
     "shap_effects_distribution",
+    "summary",
     "shap_values",
     "dependence",
     "interaction_effects",
@@ -163,7 +174,14 @@ class _Figures:
         fs = self.fontsizes
         if not spec and not fs:
             return
-        axes = list(np.ravel(ax)) if isinstance(ax, np.ndarray) else [ax]
+        if isinstance(ax, dict):  # named axes (the summary figure)
+            axes = list(ax.values())
+            top = ax.get("frame", axes[0])
+            bottom = ax.get("bars", axes[-1])
+            y_axes = [ax.get("labels", axes[0])]
+        else:
+            axes = list(np.ravel(ax)) if isinstance(ax, np.ndarray) else [ax]
+            top, bottom, y_axes = axes[0], axes[-1], axes
         values = {"target": self.target, "analysis": self.analysis}
         values.update({
             "feature": context.get("feature"),
@@ -190,13 +208,13 @@ class _Figures:
         # axis labels: x on the bottom axes, y on every axes
         label_kw = {"fontsize": fs["label"]} if "label" in fs else {}
         if "xlabel" in spec:
-            axes[-1].set_xlabel(fmt(spec["xlabel"]), **label_kw)
+            bottom.set_xlabel(fmt(spec["xlabel"]), **label_kw)
         if "ylabel" in spec:
-            for a in axes:
+            for a in y_axes:
                 a.set_ylabel(fmt(spec["ylabel"]), **label_kw)
         # title and subtitle on the top axes
         if {"title", "subtitle"} & (set(spec) | set(fs)):
-            self._set_title(axes[0], spec, fs, fmt)
+            self._set_title(top, spec, fs, fmt)
 
     @staticmethod
     def _set_title(ax, spec, fs, fmt):
@@ -1801,7 +1819,7 @@ def print_shap_interaction_values(task, results, figs):
     return fig
 
 
-def ilm_shap_values_graph(
+def print_shap_values_graph(
     task,
     results,
     figs,
@@ -1896,7 +1914,6 @@ def ilm_shap_values_graph(
             effect_pvalues(shap_effects_df.to_numpy(), shap_effects_sh_df.to_numpy()),
             index=task["x_names"],
         )
-        excl = 0
         for e in exclude:
             idx = shap_explainations.feature_names.index(e)
             shap_explainations.feature_names.remove(e)
@@ -1904,7 +1921,6 @@ def ilm_shap_values_graph(
                 shap_explainations.values, idx, axis=1
             )
             shap_explainations.data = np.delete(shap_explainations.data, idx, axis=1)
-            excl += 1
             print(f"'{e}' has been removed.")
         # Adjust for multiple comparisons within the predictors that are shown
         x_names_count = len(task["x_names"])
@@ -2007,12 +2023,7 @@ def ilm_shap_values_graph(
         # Add SHAP effect values and p values as text -------------------------
         # Loop over values
         x_left, x_right = plt.xlim()
-        y_bottom, y_top = plt.ylim()
-        # for i, (c_pred, c_val) in enumerate(shap_effects_se_mean_sort.items()):
-        # Make test string
-        #    txt_str = (str(np.around(c_val, decimals=2))+', '+figs.fmt_p(pval_se[c_pred])) #get_stars(pval_se[c_pred])
-        # Add values to plot
-        #    ax.text(x_left-.15, i-.05, txt_str, color='k', va='center', fontsize=9) #c_val
+        _, y_top = plt.ylim()
         # Get x limits
         s = "Average impact   \nPredictor     (mean|SHAP values|)"
         ax.text(
@@ -2048,6 +2059,405 @@ def ilm_shap_values_graph(
     return fig
 
 
+SUMMARY_PANELS = ("swarm", "bars", "direction", "partner")
+SUMMARY_KWARGS = (
+    "max_display", "panels", "cmap", "colors", "show_ci", "show_null", "stars", "alpha"
+)
+_SUMMARY_DEFAULTS = dict(
+    max_display=10,
+    panels=("swarm", "bars", "direction"),
+    cmap="viridis",
+    show_ci=True,
+    show_null=True,
+    stars=True,
+    alpha=0.05,
+)
+_CORRECTION_NAMES = {
+    "bonferroni": "Bonferroni",
+    "holm": "Holm",
+    "fdr_bh": "Benjamini-Hochberg (false discovery rate)",
+}
+# Colours of the summary figure; ``plot_kwargs['summary']['colors']`` overrides them
+SUMMARY_COLORS = dict(
+    significant="#2c7fb8",      # bar of a predictor with p < alpha
+    not_significant="#bcd7ea",  # bar of a predictor with p >= alpha
+    no_test="#9fb3c8",          # bar without p value (single split)
+    other="#c9c9c9",            # bar of the 'other' row
+    null="#d95f02",             # diamond: shuffled-target effect
+    categorical="#8c8c8c",      # SHAP points of categorical predictors
+    missing="#d4d4d4",          # SHAP points with a missing predictor value
+    stripe="#f3f3f3",           # shading of every other row
+    text="#111111",             # names, p values and numbers of emphasised rows
+    muted="#7a7a7a",            # the same for rows that are not significant
+)
+
+
+def _check_summary_kwargs(kwargs, interactions):
+    """Validate ``plot_kwargs['summary']``; return it as dict."""
+    kw = dict(kwargs or {})
+    bad = [k for k in kw if k not in SUMMARY_KWARGS]
+    if bad:
+        raise ValueError(
+            f"plot_kwargs['summary'] has unknown keys {bad}; allowed: {SUMMARY_KWARGS}."
+        )
+    md = kw.get("max_display", _SUMMARY_DEFAULTS["max_display"])
+    if isinstance(md, bool) or not isinstance(md, int) or md < 1:
+        raise ValueError("max_display must be a positive integer.")
+    panels = kw.get("panels", _SUMMARY_DEFAULTS["panels"])
+    if (
+        isinstance(panels, str)
+        or not panels
+        or len(set(panels)) != len(list(panels))
+        or set(panels) - set(SUMMARY_PANELS)
+    ):
+        raise ValueError(
+            f"panels must be a non-empty list without repeats from {SUMMARY_PANELS}."
+        )
+    if "partner" in panels and not interactions:
+        raise ValueError(
+            "The 'partner' panel needs an estimator fitted with shap_interactions=True."
+        )
+    for key in ("show_ci", "show_null", "stars"):
+        if key in kw and not isinstance(kw[key], bool):
+            raise ValueError(f"{key} must be True or False.")
+    alpha = kw.get("alpha", _SUMMARY_DEFAULTS["alpha"])
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not 0 < alpha <= 1:
+        raise ValueError("alpha must be a number in (0, 1].")
+    colors = kw.get("colors", {})
+    if not isinstance(colors, dict) or set(colors) - set(SUMMARY_COLORS):
+        raise ValueError(f"colors must be a dict with keys from {tuple(SUMMARY_COLORS)}.")
+    bad = [k for k, v in colors.items() if not is_color_like(v)]
+    if bad:
+        raise ValueError(f"colors {bad} are not valid matplotlib colours.")
+    try:
+        plt.get_cmap(kw.get("cmap", _SUMMARY_DEFAULTS["cmap"]))
+    except ValueError as err:
+        raise ValueError(f"cmap is not a matplotlib colormap: {err}") from None
+    return kw
+
+
+def _class_values(task, explanation, c_class):
+    """Main SHAP values (rows, features) of one class (the only one if there is just one)."""
+    v = main_shap_values(explanation, task["SHAP_INTERACTIONS"])
+    return v[:, :, 0] if v.shape[2] == 1 else v[:, :, c_class]
+
+
+def _summary_classes(task):
+    """``[(label, class index)]`` to draw: binary the positive class, multiclass all."""
+    labels, select = task.get("CLASS_LABELS"), task.get("CLASS_SELECT")
+    if labels is None:
+        return [(None, 0)]
+    if task["OBJECTIVE"] == "binary":
+        return [] if select is not None and 1 not in select else [(labels[1], 1)]
+    return [(labels[c], c) for c in range(len(labels)) if select is None or c in select]
+
+
+def _swarm_offsets(x, width=0.38, bins=30):
+    """
+    Vertical offsets that spread points sharing an x bin symmetrically
+    (a deterministic beeswarm-like strip).
+    """
+    x = np.asarray(x, dtype=float)
+    off = np.zeros(len(x))
+    if len(x) == 0:
+        return off
+    lo, hi = np.nanmin(x), np.nanmax(x)
+    idx = np.zeros(len(x), dtype=int) if hi == lo else np.minimum(
+        ((x - lo) / (hi - lo) * bins).astype(int), bins - 1
+    )
+    for b in np.unique(idx):
+        members = np.flatnonzero(idx == b)
+        order = members[np.argsort(x[members], kind="stable")]
+        step = min(2 * width / max(len(members) - 1, 1), 0.07)
+        off[order] = (np.arange(len(members)) - (len(members) - 1) / 2) * step
+    return np.clip(off, -width, width)
+
+
+def _value_colors(x, cmap, categorical, n, categorical_color, missing_color):
+    """Colours of points by predictor value; special colours if categorical or missing."""
+    grey, light = to_rgba(categorical_color), to_rgba(missing_color)
+    if categorical or x is None:
+        return np.tile(grey, (n, 1))
+    try:
+        xf = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return np.tile(grey, (n, 1))
+    finite = np.isfinite(xf)
+    if not finite.any():
+        return np.tile(light, (n, 1))
+    lo, hi = np.percentile(xf[finite], [2, 98])
+    if hi <= lo:
+        lo, hi = xf[finite].min(), xf[finite].max()
+    norm = np.full(n, 0.5) if hi <= lo else np.clip((xf - lo) / (hi - lo), 0, 1)
+    colors = plt.get_cmap(cmap)(np.where(finite, norm, 0.0))
+    colors[~finite] = light
+    return colors
+
+
+def _group_effects(task, explainations, columns, c_class):
+    """Per fold: mean |sum of the SHAP values of the predictors in ``columns``|."""
+    return np.array(
+        [
+            np.abs(_class_values(task, e, c_class)[:, columns].sum(axis=1)).mean()
+            for e in explainations
+        ]
+    )
+
+
+def _interval(task, values):
+    """Mean and approximate 95 % interval of per-fold values (NaN for a single split)."""
+    values = np.asarray(values, dtype=float)
+    mean = float(values.mean())
+    if task["TYPE"] == "CV" and len(values) >= 2 and np.isfinite(values).all():
+        half = t_dist.ppf(0.975, len(values) - 1) * corrected_std(values)
+        return mean, mean - half, mean + half
+    return mean, np.nan, np.nan
+
+
+def print_summary(task, results, figs, tables):
+    """
+    Integrated predictor summary: for every predictor (rows, most important
+    on top) its name with the p value, the SHAP values of all explained rows,
+    the mean absolute SHAP value with interval and the shuffled-target
+    reference, and the direction of the effect.
+
+    Parameters
+    ----------
+    task : dictionary
+        Dictionary holding the task describtion variables.
+    results : dictionary
+        Dictionary holding the results of the ml analyses.
+    figs : _Figures
+        Collector that receives the finished figures.
+    tables : dict
+        ``effect_sizes`` and (or None) ``interaction_effects`` tables of the
+        estimator, the source of all printed statistics.
+    """
+    kw = {**_SUMMARY_DEFAULTS, **figs.kwargs("summary")}
+    for label, c_class in _summary_classes(task):
+        _summary_figure(task, results, figs, tables, kw, label, c_class)
+
+
+def _summary_figure(task, results, figs, tables, kw, label, c_class):
+    labels = task.get("LABELS", {})
+    panels = list(kw["panels"])
+    colors = {**SUMMARY_COLORS, **kw.get("colors", {})}
+    alpha = kw["alpha"]
+    p_col = "p_value" if task["MCC"] is None else f"p_value_{task['MCC']}"
+    single = task["TYPE"] != "CV"
+
+    # Statistics: the rows of the estimator's table, most important first ---------------
+    es = tables["effect_sizes"]
+    if label is not None:
+        es = es[es["class"] == label]
+    es = es.sort_values("effect", ascending=False, kind="stable").reset_index(drop=True)
+    keep = kw["max_display"] + (1 if len(es) == kw["max_display"] + 1 else 0)  # never hide just one
+    shown, rest = es.iloc[:keep], es.iloc[keep:]
+
+    # SHAP values of all explained rows, pooled over the folds --------------------------
+    explainations = results["explainations"]
+    names = list(explainations[0].feature_names)
+    col = {n: j for j, n in enumerate(names)}
+    shap = np.vstack([_class_values(task, e, c_class) for e in explainations])
+    data = np.vstack([np.asarray(e.data, dtype=object) for e in explainations])
+    nominal = set(task["X_CAT_MULT_NAMES"])
+
+    rows = []
+    for _, r in shown.iterrows():
+        disp = labels.get(r["feature"], r["feature"])
+        j = col[disp]
+        rows.append(
+            dict(
+                name=disp, orig=r["feature"], effect=r["effect"], lo=r["effect_ci_low"],
+                hi=r["effect_ci_high"], null=r["effect_shuffled"], share=r["effect_share"],
+                p=r[p_col], slope=r["slope_per_sd"], x=data[:, j], shap=shap[:, j],
+                categorical=r["feature"] in nominal, other=False,
+            )
+        )
+    if len(rest):
+        cols_o = [col[labels.get(f, f)] for f in rest["feature"]]
+        mean, lo, hi = _interval(task, _group_effects(task, explainations, cols_o, c_class))
+        null = _group_effects(task, results["explainations_sh"], cols_o, c_class).mean()
+        rows.append(
+            dict(
+                name=f"other ({len(rest)})", orig=None, effect=mean, lo=lo, hi=hi,
+                null=null, share=np.nan, p=np.nan, slope=np.nan, x=None,
+                shap=shap[:, cols_o].sum(axis=1), categorical=True, other=True,
+            )
+        )
+    n = len(rows)
+
+    # Strongest interaction partner (optional panel) ----------------------------------------
+    partner = {}
+    inter = tables.get("interaction_effects")
+    if "partner" in panels and inter is not None:
+        sub = inter if label is None else inter[inter["class"] == label]
+        for orig in shown["feature"]:
+            cand = sub[(sub["feature_a"] == orig) & (sub["feature_b"] != orig)]
+            if len(cand):
+                top = cand.sort_values("effect", ascending=False, kind="stable").iloc[0]
+                partner[orig] = (labels.get(top["feature_b"], top["feature_b"]), top["effect"], top[p_col])
+
+    # Layout: a frame strip for the title, then one axes per column ----------------------------
+    def p_text(r):
+        if r["other"]:
+            return ""
+        if not np.isfinite(r["p"]):
+            return "n/a"
+        text = figs.fmt_p(r["p"])
+        stars = get_stars(r["p"]) if kw["stars"] else ""
+        return f"{text} {stars}".strip()
+
+    char = 0.078  # inches per character at the default font size
+    label_in = max(len(r["name"]) for r in rows) * char + 0.2
+    p_in = max(len(p_text(r)) for r in rows) * char * 0.9 + 0.2
+    partner_text = lambda v: f"x {v[0]}  {v[1]:.2f}"
+    partner_in = max([len(partner_text(v)) for v in partner.values()] or [10]) * char * 0.9 + 0.3
+    widths = {"labels": label_in + p_in, "swarm": 3.6, "bars": 3.3, "direction": 1.15, "partner": partner_in}
+    columns = ["labels"] + panels
+    top_in, strip_in, row_in, bottom_in = 1.0, 0.35, 0.42 * n, 1.15
+    fig_w = sum(widths[c] for c in columns) + 0.3
+    fig_h = top_in + strip_in + row_in + bottom_in
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    gs = fig.add_gridspec(
+        2, len(columns), width_ratios=[widths[c] for c in columns],
+        height_ratios=[strip_in, row_in], hspace=0.0, wspace=0.07,
+        left=0.01, right=0.995, top=1 - top_in / fig_h, bottom=bottom_in / fig_h,
+    )
+    frame = fig.add_subplot(gs[0, :])
+    frame.set_axis_off()
+    axes = {"frame": frame}
+    first = None
+    for i, name in enumerate(columns):
+        ax = fig.add_subplot(gs[1, i], sharey=first)
+        first = first or ax
+        axes[name] = ax
+    y = np.arange(n)[::-1]
+    first.set_ylim(-0.5, n - 0.5)
+    for name, ax in axes.items():
+        if name == "frame":
+            continue
+        for k, yy in enumerate(y):
+            if k % 2 == 0:
+                ax.axhspan(yy - 0.5, yy + 0.5, color=colors["stripe"], zorder=0, lw=0)
+        ax.tick_params(left=False, labelleft=False)
+        for side in ("top", "right", "left"):
+            ax.spines[side].set_visible(False)
+        ax.set_title(
+            {"labels": "predictor and p value", "swarm": "SHAP value per row",
+              "bars": "importance", "direction": "direction", "partner": "top interaction"}[name],
+            fontsize=9, color="#444444", pad=4,
+        )
+
+    # Left column: name and p value ----------------------------------------------------------------
+    ax = axes["labels"]
+    ax.set_xlim(0, 1)
+    ax.set_xticks([])
+    ax.spines["bottom"].set_visible(False)
+    x_name = label_in / (label_in + p_in)
+    for r, yy in zip(rows, y):
+        significant = np.isfinite(r["p"]) and r["p"] < alpha
+        strong = significant or not np.isfinite(r["p"]) and not r["other"]
+        ax.text(x_name, yy, r["name"], ha="right", va="center", fontsize=10,
+                color=colors["text"] if strong else colors["muted"],
+                fontweight="bold" if significant else "normal")
+        ax.text(0.995, yy, p_text(r), ha="right", va="center", fontsize=9,
+                color=colors["text"] if significant else colors["muted"])
+
+    # SHAP values per row (beeswarm) ----------------------------------------------------------------
+    if "swarm" in panels:
+        ax = axes["swarm"]
+        size = 14 if len(shap) <= 200 else 8 if len(shap) <= 1000 else 4
+        for r, yy in zip(rows, y):
+            ax.scatter(r["shap"], yy + _swarm_offsets(r["shap"]),
+                       c=_value_colors(r["x"], kw["cmap"], r["categorical"], len(r["shap"]),
+                                       colors["categorical"], colors["missing"]),
+                       s=size, linewidths=0, alpha=0.85, zorder=3)
+        ax.axvline(0, color="#888888", lw=0.8, zorder=1)
+        unit = "target units" if task["OBJECTIVE"] == "regression" else "log-odds"
+        ax.set_xlabel(f"SHAP value ({unit})", fontsize=10)
+        gap = 0.75 / row_in
+        cax = ax.inset_axes([0.3, -gap, 0.4, 0.1 / row_in])
+        cax.imshow(np.linspace(0, 1, 128)[None, :], aspect="auto", cmap=kw["cmap"], extent=[0, 1, 0, 1])
+        cax.set_xticks([])
+        cax.set_yticks([])
+        for side in cax.spines.values():
+            side.set_visible(False)
+        cax.text(-0.03, 0.5, "low", ha="right", va="center", fontsize=8, transform=cax.transAxes)
+        cax.text(1.03, 0.5, "high", ha="left", va="center", fontsize=8, transform=cax.transAxes)
+        cax.text(0.5, -0.9, "predictor value (grey: categorical or missing)", ha="center",
+                 va="top", fontsize=8, color="#444444", transform=cax.transAxes)
+
+    # Importance: bars, interval, shuffled-target reference -------------------------------------------
+    if "bars" in panels:
+        ax = axes["bars"]
+        unit = "target units" if task["OBJECTIVE"] == "regression" else "log-odds"
+        top_x = max(max(r["effect"], r["null"], r["hi"] if np.isfinite(r["hi"]) else 0) for r in rows)
+        for r, yy in zip(rows, y):
+            if r["other"]:
+                color = colors["other"]
+            elif not np.isfinite(r["p"]):
+                color = colors["no_test"]
+            else:
+                color = colors["significant"] if r["p"] < alpha else colors["not_significant"]
+            ax.barh(yy, r["effect"], height=0.55, color=color, zorder=3)
+            if kw["show_ci"] and np.isfinite(r["lo"]):
+                ax.errorbar(r["effect"], yy, xerr=[[r["effect"] - max(r["lo"], 0)], [r["hi"] - r["effect"]]],
+                            fmt="none", ecolor=colors["text"], elinewidth=1, capsize=2, zorder=4)
+            if kw["show_null"]:
+                ax.scatter(r["null"], yy, marker="D", s=26, facecolors="white",
+                           edgecolors=colors["null"], linewidths=1.3, zorder=5)
+            end = max(r["effect"], r["hi"] if np.isfinite(r["hi"]) else 0, r["null"] if kw["show_null"] else 0)
+            text = f"{r['effect']:.2f}" + (f"  {r['share']:.0f}%" if np.isfinite(r["share"]) else "")
+            ax.text(end + 0.03 * top_x, yy, text, ha="left", va="center", fontsize=9, color=colors["text"])
+        ax.set_xlim(0, top_x * 1.55)
+        ax.set_xlabel(f"mean |SHAP value| ({unit})", fontsize=10)
+
+    # Direction ------------------------------------------------------------------------------------------------
+    if "direction" in panels:
+        ax = axes["direction"]
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        ax.spines["bottom"].set_visible(False)
+        for r, yy in zip(rows, y):
+            text = f"{r['slope']:+.2f}/SD" if np.isfinite(r["slope"]) else "\u2014"
+            ax.text(0.5, yy, text, ha="center", va="center", fontsize=9, color=colors["text"])
+
+    # Strongest interaction partner -----------------------------------------------------------------------------
+    if "partner" in panels:
+        ax = axes["partner"]
+        ax.set_xlim(0, 1)
+        ax.set_xticks([])
+        ax.spines["bottom"].set_visible(False)
+        for r, yy in zip(rows, y):
+            if r["orig"] in partner:
+                name, eff, pv = partner[r["orig"]]
+                strong = np.isfinite(pv) and pv < alpha
+                ax.text(0.04, yy, partner_text((name, eff)), ha="left", va="center", fontsize=9,
+                        color=colors["text"] if strong else colors["muted"])
+
+    # Title and footnote (the default subtitle) -------------------------------------------------------------------
+    title = f"{task['ANALYSIS_NAME']} predictor summary for {task['y_name'][0]}"
+    if label is not None:
+        title += f" (class: {label})"
+    if single:
+        line1 = "single train-test split: no intervals or p values; diamonds: shuffled-target model"
+    else:
+        adj = _CORRECTION_NAMES.get(task["MCC"])
+        line1 = (
+            "bars: mean over the outer folds with 95 % interval; diamonds: shuffled-target model; "
+            "p: one-sided vs. shuffled model" + (f", {adj}-adjusted" if adj else "")
+        )
+    line2 = "colour: predictor value"
+    if len(rest):
+        line2 += f"; {len(rest)} more predictor{'s' if len(rest) > 1 else ''} summed in 'other'"
+    frame.set_title(f"{title}\n{line1}\n{line2}", fontsize=10)
+
+    name = "summary" if label is None else f"summary:class_{label}"
+    figs.add(name, "summary", fig, axes, class_label=label)
+    return fig
+
+
 def _class_results(results, i_class):
     """Results with the SHAP explanations reduced to one class (last axis)."""
 
@@ -2076,7 +2486,7 @@ def _shap_figures(task, results, figs, types, style):
         if style == "beeswarm":
             print_shap_values(task, results, figs)
         else:
-            ilm_shap_values_graph(task, results, figs)
+            print_shap_values_graph(task, results, figs)
     if "dependence" in types:
         print_shap_dependences(task, results, figs)
     if "interaction_effects" in types:
@@ -2169,14 +2579,24 @@ def make_figures(
         A fitted estimator, or the directory of a stored one (see
         :func:`ncvgbdt.load_model`).
     plot_type : str, list of str or None, default None
-        Which figures to draw. ``None``: ``'fit'``, ``'shap_effects'``,
-        ``'shap_effects_distribution'`` and ``'shap_values'``. ``'all'``:
-        every type that applies. Types:
+        Which figures to draw. ``None``: ``'fit'``, ``'summary'``,
+        ``'shap_effects'``, ``'shap_effects_distribution'`` and
+        ``'shap_values'``. ``'all'``: every type that applies. Types:
 
         * ``'fit'``: regression: predicted vs. true (``fit_scatter``) and
           violin plots of R2 / MAE against the shuffled-target baseline
           (``fit_violin``); classification: class-weighted confusion matrix
           (``fit_confusion``) and violin plot of the balanced accuracy.
+        * ``'summary'``: the integrated predictor summary. One row per
+          predictor, most important first: the name with its p value, the
+          SHAP values of all explained rows as a beeswarm (colour: predictor
+          value; grey: categorical or missing), the mean absolute SHAP value
+          with 95 % interval and the shuffled-target effect (diamond), and the
+          direction of the effect. All statistics are those of
+          ``effect_sizes_``. The axes are returned as a dict
+          (``frame``, ``labels``, ``swarm``, ``bars``, ``direction``,
+          ``partner``); the title goes on ``frame``, ``xlabel`` of ``texts`` on
+          ``bars`` and ``ylabel`` on ``labels``. See ``plot_kwargs``.
         * ``'shap_effects'``: mean absolute SHAP value per predictor with
           effect sizes and p values against the shuffled-target model.
         * ``'shap_effects_distribution'``: the same as violin plots over the
@@ -2205,9 +2625,21 @@ def make_figures(
         ``'shap_effects_distribution'`` (``seaborn.violinplot``),
         ``'fit_confusion'`` and ``'interaction_effects'``
         (``seaborn.heatmap``), ``'shap_effects'`` (``Series.plot``),
+        ``'summary'`` (its own options, among them ``cmap`` and ``colors``
+        for the colour scheme: ``max_display`` (default 10; the rest
+        is summed in one 'other' row, a single hidden predictor is shown
+        instead), ``panels`` (default ``['swarm', 'bars', 'direction']``; also
+        ``'partner'``, the strongest interaction partner, which needs
+        ``shap_interactions=True``), ``cmap`` (default ``'viridis'``),
+        ``colors`` (a dict overriding single colours: ``significant``,
+        ``not_significant``, ``no_test``, ``other``, ``null``, ``categorical``,
+        ``missing``, ``stripe``, ``text``, ``muted``), ``show_ci``,
+        ``show_null``, ``stars`` (all default True) and ``alpha``
+        (significance level that decides which bars and names are emphasised,
+        default 0.05)),
         ``'shap_values'`` (``shap.plots.beeswarm``; with
         ``shap_values_style='graph'`` also ``title``, ``exclude``,
-        ``rename_dict`` and ``stars``, see :func:`ilm_shap_values_graph`),
+        ``rename_dict`` and ``stars``, see :func:`print_shap_values_graph`),
         ``'dependence'`` (``shap.plots.scatter``), ``'interaction_values'``
         (``shap.dependence_plot``) and ``'parameters'``
         (``seaborn.histplot``). Everything else can be changed afterwards on
@@ -2224,7 +2656,7 @@ def make_figures(
         figures. ``None``: all classes.
     shap_values_style : {'beeswarm', 'graph'}, default 'beeswarm'
         ``'beeswarm'``: standard SHAP beeswarm plot. ``'graph'``: alternative
-        graph with effect sizes and p values (:func:`ilm_shap_values_graph`).
+        graph with effect sizes and p values (:func:`print_shap_values_graph`).
     multiple_comparison_correction : {None, 'bonferroni', 'holm', 'fdr_bh'} or bool, default None
         Correction of the p values of the SHAP effects shown in the figures:
         Bonferroni, Holm (step-down, family-wise error rate) or
@@ -2320,6 +2752,7 @@ def make_figures(
                 f"{PLOT_KWARGS_KINDS} and values dicts."
             )
     _check_correction(multiple_comparison_correction)
+    _check_summary_kwargs((plot_kwargs or {}).get("summary"), interactions)
     texts = _check_texts(texts)
     fontsizes = _check_fontsizes(fontsizes)
     labels = _check_labels(labels, task["x_names"])
@@ -2363,7 +2796,13 @@ def make_figures(
         else:
             print_classification_confusion(task, results, figs)
             print_classification_violin(task, results, figs)
-    shap_types = [t for t in types if t not in ("fit", "parameters")]
+    if "summary" in types:
+        tables = {
+            "effect_sizes": model.effect_sizes_,
+            "interaction_effects": model.interaction_effects_ if interactions else None,
+        }
+        print_summary(task, results, figs, tables)
+    shap_types = [t for t in types if t not in ("fit", "summary", "parameters")]
     if shap_types and task["OBJECTIVE"] == "multiclass" and interactions:
         # Interaction values exist per class. The interaction figures expect
         # one (rows x features x features) array, so draw the SHAP figures

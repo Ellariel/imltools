@@ -21,10 +21,10 @@ uv add /path/to/imltools     # into another uv project
 pip install /path/to/imltools
 ```
 
-Python >= 3.12. It works with the pinned-era stack (numpy 1.26 / shap 0.46 /
-scikit-learn 1.5 / lightgbm 4.5) and with current releases (numpy 2, shap 0.54,
-...) on Python 3.12 and 3.13. **Numbers differ between these stacks** (see
-"Reproducibility").
+Python >= 3.12 (tested on 3.12 and 3.13) with current library releases: numpy >= 2.1,
+pandas >= 3, scikit-learn >= 1.9, LightGBM >= 4.6, SHAP >= 0.47. Older environments
+(numpy 1, scikit-learn 1.5, shap 0.46, such as the 2024 setup of the original scripts)
+are not supported.
 
 ## Quick start
 
@@ -65,9 +65,11 @@ method with options and defaults is documented in the docstrings, e.g.
 `help(ncvgbdt.NCVGBDTRegressor)` and `help(ncvgbdt.make_figures)`.
 
 A full walkthrough (grouped data, missing values, regression, classification, effect
-sizes, editable figures, interactions, choosing the grouping unit, final model, saving
-and loading) is in [examples/full_example.ipynb](examples/full_example.ipynb). The
-`examples/` folder is not part of the installed package.
+sizes and p values, the predictor summary figure and how to restyle it, editable figures,
+interactions, choosing the grouping unit, final model, saving and loading) is in
+[examples/full_example.ipynb](examples/full_example.ipynb). Run it with
+`uv run --group examples jupyter lab examples/full_example.ipynb`. The `examples/`
+folder is not part of the installed package.
 
 `fit` runs the **evaluation**: nested cross-validation giving an honest
 performance estimate and SHAP effects. It does not leave you with one "the
@@ -122,7 +124,7 @@ edited afterwards:
 import matplotlib.pyplot as plt
 from ncvgbdt import make_figures, save_figures
 
-figs = make_figures(model)  # default: fit, SHAP effects, SHAP values
+figs = make_figures(model)  # default: fit, summary, SHAP effects, SHAP values
 fig, ax = figs["shap_values"]  # {name: (fig, ax)}, in drawing order
 ax.set_title("My title")
 save_figures(figs, "out", fig_format=["png", "pdf"], dpi=300)  # after editing
@@ -138,14 +140,15 @@ make_figures(
 ```
 
 - **`plot_type`** selects what is drawn: `"fit"` (predicted vs. true or confusion
-  matrix, plus violin plots against the shuffled-target baseline), `"shap_effects"`,
+  matrix, plus violin plots against the shuffled-target baseline), `"summary"` (the
+  integrated predictor figure, see below), `"shap_effects"`,
   `"shap_effects_distribution"`, `"shap_values"` (beeswarm), `"dependence"`,
   `"interaction_effects"`, `"interaction_values"` (these two need
   `shap_interactions=True`) and `"parameters"` (tuned hyperparameters); a string,
-  a list or `"all"`. The default is the four cheap ones (`fit`, `shap_effects`,
-  `shap_effects_distribution`, `shap_values`): `dependence` and the interaction
-  types create one figure per predictor or predictor pair.
-- **Names** are stable and say what a figure is: `fit_scatter`, `fit_violin`,
+  a list or `"all"`. The default is the five cheap ones (`fit`, `summary`,
+  `shap_effects`, `shap_effects_distribution`, `shap_values`): `dependence` and the
+  interaction types create one figure per predictor or predictor pair.
+- **Names** are stable and say what a figure is: `fit_scatter`, `fit_violin`, `summary`,
   `shap_values`, `dependence:wt`, `interaction_values:a:b`; per-class figures end
   in `:class_<label>` (binary: class 0 mirrors class 1; multiclass with
   interaction values: all SHAP figures are drawn per class). `classes=[...]`
@@ -161,6 +164,49 @@ make_figures(
 - **Open figures:** matplotlib keeps every pyplot figure open (and warns above 20);
   `plot_type="all"` can create dozens. Close them with `plt.close("all")`. In a
   notebook the inline backend shows every returned figure at the end of the cell.
+
+**The predictor summary** (`plot_type="summary"`) is the one figure that shows what
+is important about the predictors. One row per predictor, most important on top:
+
+```
+ predictor and p     SHAP value per row              importance                  direction
+ Trust     p<.001 *** ··:::::••••:::··  (colour)  ████████████ ├──┤ ◇  0.72  48%    +0.83/SD
+ Urban     p=.008 **     ··:••::··                ████ ├┤ ◇          0.12   8%    +0.12/SD
+ Age       p=.261          ····                   ▌ ├┤ ◇            0.04   3%    +0.01/SD
+```
+
+- **Name and p value** side by side; names and bars of significant predictors are
+  emphasised, the others are pale (`alpha`, default 0.05). The p value is the one of
+  `effect_sizes_`: `multiple_comparison_correction` chooses the adjusted version, and
+  `format_p` its text.
+- **SHAP values per row**: a beeswarm of all explained test rows, coloured by the
+  predictor value (low to high; `cmap`), so direction, non-linearity and spread are
+  visible. Categorical predictors are grey, missing values light grey.
+- **Importance**: bar = mean absolute SHAP value (mean over the outer folds) with the
+  approximate 95 % interval, and the percentage of the total. The **diamond** is the
+  same effect for the shuffled-target model, the reference without any real relation:
+  the gap between bar and diamond is what the p value summarises.
+- **Direction**: the change of the prediction per +1 SD of the predictor
+  (`slope_per_sd`); a dash for categorical predictors.
+- With more than `max_display` predictors (default 10) the rest is summed into one
+  "other (k)" row. SHAP values add up, so its effect is that of the summed SHAP values.
+  A single hidden predictor is shown instead. A single train-test split has no
+  intervals or p values; the figure says so.
+- Options via `plot_kwargs={"summary": {...}}`: `max_display`, `panels` (a subset and
+  order of `"swarm"`, `"bars"`, `"direction"`, `"partner"`; `"partner"` adds the strongest
+  interaction partner and needs `shap_interactions=True`), `show_ci`, `show_null`,
+  `stars`, `alpha`, and the colour scheme (next item).
+- **Colours:** `cmap` is the colour map of the beeswarm (default `"viridis"`; any
+  matplotlib colour map or its name) and `colors` a dict that overrides single colours
+  (any matplotlib colour): `significant`, `not_significant`, `no_test` (bars without a p
+  value), `other` (the "other" row), `null` (the diamonds), `categorical`, `missing`
+  (SHAP points), `stripe` (row shading), `text` and `muted` (emphasised and
+  not significant rows). For example
+  `plot_kwargs={"summary": {"cmap": "plasma", "colors": {"significant": "#b2182b", "not_significant": "#f4a582", "null": "#2166ac"}}}`.
+- Binary targets show the positive class (`summary:class_1`), multiclass targets one
+  figure per class (`classes=[...]` restricts them). The axes are returned as a dict
+  (`frame`, `labels`, `swarm`, `bars`, `direction`, `partner`); `texts` puts the title on
+  `frame`, `xlabel` on `bars` and `ylabel` on `labels`.
 
 **Titles, names, sizes and p-value text.** One call can draw dozens of figures, so text
 options are *scoped* instead of being single `title=` / `xlabel=` arguments:
@@ -217,8 +263,8 @@ make_figures(
    CV repeated until about `n_samples_inner_cv` predictions (1 to 10 repeats).
 3. **Fixed** LightGBM settings: 100 leaves, learning rate 0.01, 1000 rounds, GOSS,
    `min_child_samples` 2, no L1/L2 penalty.
-4. **Scoring** on the outer test fold: R2, MAE, MSE (regression) or balanced
-   accuracy (classification).
+4. **Scoring** on the outer test fold: R2, MAE, MSE, RMSE (regression) or balanced
+   accuracy, AUC, log loss and more (classification, see "Scores").
 5. **Baseline**: the tuned model is refit on shuffled training targets and scored
    and explained on the same test fold.
 6. **SHAP** values on at most `max_samples_shap` random rows of each test fold.
@@ -395,8 +441,8 @@ its mirror image). Effects of correlated predictors are shared between them (see
   single value per predictor (SHAP values are additive).
 - **Multiclass interactions:** with `shap_interactions=True` the interaction
   values are stored per class (rows x features x features x classes). The
-  interaction figures and all other SHAP figures are drawn once per class (file
-  names end in `_class_<label>`), as for a binary target. Summing the interaction
+  interaction figures and all other SHAP figures are drawn once per class (figure
+  names end in `:class_<label>`), as for a binary target. Summing the interaction
   values of a feature over its partners gives its main SHAP value, so the effects
   equal those of a run without interactions (tested).
 - **Binary tasks**: main-effect SHAP values are stored with a class axis for
@@ -413,9 +459,9 @@ its mirror image). Effects of correlated predictors are shared between them (see
   targets, random test groups. Two runs with the same seed, same data and same
   library versions give identical results (tested). `seed=None` makes tuning and
   models unseeded.
-- **Results differ between library versions** (e.g. numpy 1 / scikit-learn 1.5 vs.
-  current releases) even with the same seed, because scikit-learn and LightGBM
-  change their random number handling. Record versions with your results
+- **Results can differ between library versions** (e.g. between scikit-learn or
+  LightGBM releases) even with the same seed, because they change their random number
+  handling. Record versions with your results
   (`uv.lock`, `pip freeze`).
 - Fold assignment depends on the order of the group labels; changing the sort
   order of groups changes folds, hence scores.
@@ -478,9 +524,9 @@ multi-category predictors inside the pipeline (binary/multiclass target type for
 classification, SHAP values summed back per predictor); shuffled-target baseline
 that reuses the tuned hyperparameters; tree SHAP without background data;
 one-sided corrected resampled t-test (signed t statistic) with optional Bonferroni
-correction (here also Holm and false discovery rate); mean absolute SHAP value as predictor effect; missing predictor values
-handled by LightGBM; SHAP interaction values for multiclass targets (stored per class
-and aggregated over target-encoded columns).
+correction (here also Holm and false discovery rate); mean absolute SHAP value as
+predictor effect; missing predictor values handled by LightGBM; SHAP interaction values
+for multiclass targets (stored per class and aggregated over target-encoded columns).
 
 ### Form and interface
 - **Package instead of scripts.** Upstream is a set of scripts configured by
@@ -498,10 +544,10 @@ and aggregated over target-encoded columns).
 - **Tests and documentation:** an automated test suite (reference values, exact
   reproducibility, classification, grouped splits, storage, resuming), docstrings
   with all options and defaults, and this README.
-- **Library versions.** Tested on Python 3.12 and 3.13 with current releases
-  (numpy 2, scikit-learn, shap 0.54, pandas 3) and with the older numpy 1.26 /
-  shap 0.46 / scikit-learn 1.5 stack. The shap source patches described in
-  upstream's `Readme.txt` were not needed for the configurations supported here.
+- **Library versions.** Current releases only (numpy 2, pandas 3, scikit-learn 1.9,
+  LightGBM 4.6, shap 0.47 or newer), tested on Python 3.12 and 3.13. Upstream's
+  `Readme.txt` asks users to patch shap's source; see "Shap source patches" below for
+  what is done here instead.
 
 ### Reproducibility
 Upstream fixes the outer split and the SHAP subsample (`random_state=1000`), but
@@ -551,8 +597,12 @@ give identical results (tested).
   default; `missing='drop'` removes such rows instead. Rows with a missing target
   are dropped in both; rows with a missing group are dropped here.
 - **Shap source patches:** upstream's `Readme.txt` describes two patches of shap's
-  `_tree.py`. They were not needed for the supported configurations, including
-  multiclass interaction values, with shap 0.46 and 0.54.
+  `_tree.py`. (1) Some shap versions raise "the background dataset ... does not cover
+  all the leaves" for a model that has a node with zero weight, although no background
+  data is used. This happens depending on the model and the LightGBM version; here the
+  check is skipped at runtime when no background data is used (SHAP values plus base
+  value still equal the model output, checked on a model that triggered the error).
+  (2) Interaction values for multiclass targets needed no patch.
 - Upstream's other scripts: the exploratory data analysis (`iml_1_eda.py`) and the
   TabPFN variant (`iml_2_mdl_tabpfn.py`); and the `shapiq` dependency.
 - Fixed 5 outer and inner folds (as upstream), and no tuning beyond the three
@@ -561,16 +611,18 @@ give identical results (tested).
 ## Development
 
 ```
-uv run pytest            # about 5 minutes
+uv run pytest            # about 15 minutes (many figures are drawn)
 ```
 
-`tests/test_example.py` re-runs the mtcars example (`tests/data/mtcars.csv`) and compares with reference
-values (one set per numpy major version, with a small tolerance) and checks exact
-reproducibility; `tests/test_modes.py` covers classification, grouped
-train-test splits, interactions, validation and helpers; `tests/test_estimator.py`
-covers the estimator interface, JSON storage, loading, resuming and the final
-model. To test the older stack:
+`tests/test_example.py` re-runs the mtcars example (`tests/data/mtcars.csv`), compares
+with reference values (with a small tolerance) and checks exact reproducibility;
+`tests/test_modes.py` covers classification, grouped train-test splits, interactions,
+missing values, validation and helpers; `tests/test_estimator.py` covers the estimator
+interface, JSON storage, loading, resuming and the final model; `tests/test_figures.py`
+covers the figure interface (plot types, names, texts, labels, colours, saving) and
+checks that the figures show the numbers of the tables. To test the lowest supported
+versions of the direct dependencies:
 
 ```
-uv run --isolated --python 3.12 --with numpy==1.26.4 --with shap==0.46.0 --with scipy==1.12.0 --with scikit-learn==1.5.2 --with lightgbm==4.5.0 --with pandas==2.2.3 pytest
+uv run --isolated --resolution lowest-direct pytest
 ```

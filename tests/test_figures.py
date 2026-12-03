@@ -21,7 +21,7 @@ from ncvgbdt.plotting import _call, save_figures  # noqa: E402
 
 FAST = dict(n_rep_outer_cv=1, n_samples_inner_cv=10, n_samples_rs=4,
             max_samples_shap=15)
-DEFAULT_KEYS = {"fit_scatter", "fit_violin", "shap_effects",
+DEFAULT_KEYS = {"fit_scatter", "fit_violin", "summary", "shap_effects",
                 "shap_effects_distribution", "shap_values"}
 
 
@@ -33,6 +33,7 @@ def data():
                        "a": rng.normal(size=n), "b": rng.normal(size=n)})
     df["y"] = df.a * 2 + rng.normal(size=n)
     df["bin"] = (df.a + rng.normal(size=n) > 0).astype(int)
+    df["c"] = rng.integers(0, 4, n)          # categorical predictor (target encoded)
     return df
 
 
@@ -63,7 +64,9 @@ def clf(data):
 
 
 def _is_axes(ax):
-    items = np.ravel(ax) if isinstance(ax, np.ndarray) else [ax]
+    if isinstance(ax, dict):          # named axes (the summary figure)
+        ax = list(ax.values())
+    items = np.ravel(ax) if isinstance(ax, np.ndarray) else (ax if isinstance(ax, list) else [ax])
     return all(isinstance(a, Axes) for a in items)
 
 
@@ -254,7 +257,8 @@ def test_save_figures_keeps_names_apart(tmp_path):
 
 # --- labels, texts, font sizes and the p-value formatter ------------------------
 
-ALL_TYPES = ["fit", "shap_effects", "shap_values", "dependence", "interaction_effects"]
+ALL_TYPES = ["fit", "summary", "shap_effects", "shap_values", "dependence",
+             "interaction_effects"]
 
 
 def _all_text(figs):
@@ -432,3 +436,262 @@ def test_class_placeholder_per_class(clf):
                         texts={"shap_effects": {"title": "Class {class}"}})
     assert figs["shap_effects:class_0"][1].get_title() == "Class 0"
     assert figs["shap_effects:class_1"][1].get_title() == "Class 1"
+
+
+# --- the integrated summary figure ------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def reg_cat(data):
+    """Continuous and target-encoded predictors, with interaction values."""
+    return NCVGBDTRegressor(x_con_names=["a", "b"], x_cat_mult_names=["c"],
+                            shap_interactions=True, **FAST).fit(data, "y", groups="pid")
+
+
+@pytest.fixture(scope="module")
+def multi_inter(data):
+    d = data.assign(multi=pd.cut(data.a + 0.5 * data.c, [-99, 0, 1.5, 99], labels=False))
+    return NCVGBDTClassifier(x_con_names=["a", "b"], shap_interactions=True,
+                             **FAST).fit(d, "multi", groups="pid")
+
+
+def _rows(fig_axes):
+    """{row y: (name text, p text)} from the label column of a summary figure."""
+    ax = fig_axes[1]["labels"]
+    names = {round(t.get_position()[1]): t.get_text()
+             for t in ax.texts if t.get_fontsize() == 10}
+    ps = {round(t.get_position()[1]): t.get_text()
+          for t in ax.texts if t.get_fontsize() == 9}
+    return {y: (names[y], ps[y]) for y in names}
+
+
+def _bar_widths(ax):
+    """{row y: width} of the importance bars (zebra stripes have height 1)."""
+    return {round(r.get_y() + r.get_height() / 2): r.get_width()
+            for r in ax.patches if abs(r.get_height() - 0.55) < 1e-9}
+
+
+def _diamonds(ax):
+    from matplotlib.collections import PathCollection
+    out = {}
+    for c in ax.collections:
+        if isinstance(c, PathCollection) and len(c.get_offsets()) == 1:
+            x, y = c.get_offsets()[0]
+            out[round(y)] = x
+    return out
+
+
+def test_summary_has_named_axes(reg):
+    figs = make_figures(reg, plot_type="summary")
+    assert set(figs) == {"summary"}
+    fig, axes = figs["summary"]
+    assert isinstance(fig, Figure) and _is_axes(axes)
+    assert list(axes) == ["frame", "labels", "swarm", "bars", "direction"]
+
+
+def test_summary_shows_the_table_values(reg_cat):
+    from ncvgbdt.format import format_p
+    fig_axes = make_figures(reg_cat, plot_type="summary")["summary"]
+    es = reg_cat.effect_sizes_.sort_values("effect", ascending=False).reset_index(drop=True)
+    rows = _rows(fig_axes)
+    ys = sorted(rows, reverse=True)                       # top row first
+    assert [rows[y][0] for y in ys] == list(es["feature"])   # sorted by effect
+    for y, (_, r) in zip(ys, es.iterrows()):
+        assert rows[y][1].startswith(format_p(r["p_value"]))      # p value by the name
+    bars = fig_axes[1]["bars"]
+    widths, nulls = _bar_widths(bars), _diamonds(bars)
+    for y, (_, r) in zip(ys, es.iterrows()):
+        assert widths[y] == pytest.approx(r["effect"])
+        assert nulls[y] == pytest.approx(r["effect_shuffled"])
+    texts = [t.get_text() for t in bars.texts]
+    for _, r in es.iterrows():
+        assert f"{r['effect']:.2f}  {r['effect_share']:.0f}%" in texts
+    direction = {round(t.get_position()[1]): t.get_text()
+                 for t in fig_axes[1]["direction"].texts}
+    for y, (_, r) in zip(ys, es.iterrows()):
+        expected = "\u2014" if np.isnan(r["slope_per_sd"]) else f"{r['slope_per_sd']:+.2f}/SD"
+        assert direction[y] == expected
+    # the target-encoded predictor has no direction
+    assert direction[ys[list(es["feature"]).index("c")]] == "\u2014"
+
+
+@pytest.mark.parametrize("correction, column", [
+    (None, "p_value"), ("holm", "p_value_holm"), ("fdr_bh", "p_value_fdr_bh"),
+    ("bonferroni", "p_value_bonferroni")])
+def test_summary_shows_the_chosen_correction(reg_cat, correction, column):
+    from ncvgbdt.format import format_p
+    fig_axes = make_figures(reg_cat, plot_type="summary",
+                            multiple_comparison_correction=correction)["summary"]
+    es = reg_cat.effect_sizes_.set_index("feature")
+    for _, (name, ptext) in _rows(fig_axes).items():
+        assert ptext.startswith(format_p(es.loc[name, column]))
+    note = fig_axes[1]["frame"].get_title()
+    if correction:
+        assert {"bonferroni": "Bonferroni", "holm": "Holm",
+                "fdr_bh": "Benjamini-Hochberg"}[correction] in note
+    else:
+        assert "adjusted" not in note
+
+
+def test_summary_other_row_follows_shap_additivity(reg_cat):
+    """max_display=1: the rest is one row whose effect is that of the summed SHAP
+    values (SHAP values add up)."""
+    es = reg_cat.effect_sizes_.sort_values("effect", ascending=False)
+    top, others = es["feature"].iloc[0], list(es["feature"].iloc[1:])
+    figs = make_figures(reg_cat, plot_type="summary",
+                        plot_kwargs={"summary": {"max_display": 1}})
+    fig_axes = figs["summary"]
+    rows = _rows(fig_axes)
+    assert rows[1][0] == top and rows[0] == (f"other ({len(others)})", "")
+    sv = reg_cat.shap_values_
+    per_fold = (sv[sv["feature"].isin(others)].groupby(["fold", "row"])["shap_value"]
+                .sum().abs().groupby("fold").mean())
+    assert _bar_widths(fig_axes[1]["bars"])[0] == pytest.approx(per_fold.mean())
+    assert "2 more predictors summed in 'other'" in fig_axes[1]["frame"].get_title()
+
+
+def test_summary_never_hides_a_single_predictor(reg_cat):
+    # three predictors, max_display=2: showing 'other (1)' would hide nothing useful
+    fig_axes = make_figures(reg_cat, plot_type="summary",
+                            plot_kwargs={"summary": {"max_display": 2}})["summary"]
+    names = [v[0] for v in _rows(fig_axes).values()]
+    assert len(names) == 3 and not any(n.startswith("other") for n in names)
+
+
+def test_summary_panels_and_switches(reg_cat):
+    from matplotlib.container import ErrorbarContainer
+    from matplotlib.collections import PathCollection
+    only = make_figures(reg_cat, plot_type="summary",
+                        plot_kwargs={"summary": {"panels": ["bars"]}})["summary"][1]
+    assert list(only) == ["frame", "labels", "bars"]
+    bars = make_figures(reg_cat, plot_type="summary", plot_kwargs={"summary": {
+        "panels": ["bars"], "show_ci": False, "show_null": False}})["summary"][1]["bars"]
+    assert not any(isinstance(c, ErrorbarContainer) for c in bars.containers)
+    assert not any(isinstance(c, PathCollection) for c in bars.collections)
+    full = make_figures(reg_cat, plot_type="summary",
+                        plot_kwargs={"summary": {"panels": ["bars"]}})["summary"][1]["bars"]
+    assert any(isinstance(c, ErrorbarContainer) for c in full.containers)
+    stars = make_figures(reg_cat, plot_type="summary", plot_kwargs={"summary": {"stars": False}}
+                         )["summary"]
+    assert not any("*" in ptext for _, ptext in _rows(stars).values())
+    partner = make_figures(reg_cat, plot_type="summary", plot_kwargs={
+        "summary": {"panels": ["bars", "partner"]}})["summary"][1]["partner"]
+    assert partner.texts and all(t.get_text().startswith("x ") for t in partner.texts)
+
+
+def test_summary_kwargs_errors(reg_cat, reg_plain):
+    for bad in ({"nope": 1}, {"max_display": 0}, {"max_display": 2.5}, {"panels": []},
+                {"panels": ["bars", "bars"]}, {"panels": ["x"]}, {"panels": "bars"},
+                {"show_ci": "yes"}, {"alpha": 0}, {"alpha": 1.5}, {"cmap": "not_a_cmap"},
+                {"colors": "red"}, {"colors": {"nope": "red"}},
+                {"colors": {"significant": "not-a-colour"}}):
+        with pytest.raises(ValueError):
+            make_figures(reg_cat, plot_type="summary", plot_kwargs={"summary": bad})
+    with pytest.raises(ValueError, match="shap_interactions=True"):
+        make_figures(reg_plain, plot_type="summary",
+                     plot_kwargs={"summary": {"panels": ["partner"]}})
+
+
+def test_summary_colours_categorical_predictors_grey(reg_cat):
+    from matplotlib.collections import PathCollection
+    from matplotlib.colors import to_rgba
+    fig_axes = make_figures(reg_cat, plot_type="summary")["summary"]
+    es = reg_cat.effect_sizes_.sort_values("effect", ascending=False).reset_index(drop=True)
+    y_of = {f: len(es) - 1 - i for i, f in enumerate(es["feature"])}
+    colours = {}
+    for c in fig_axes[1]["swarm"].collections:
+        if isinstance(c, PathCollection) and len(c.get_offsets()) > 1:
+            colours[round(np.mean(c.get_offsets()[:, 1]))] = np.unique(
+                np.round(c.get_facecolor()[:, :3], 3), axis=0)       # RGB, alpha ignored
+    grey = np.round(to_rgba("#8c8c8c")[:3], 3)
+    assert (colours[y_of["c"]] == grey).all() and len(colours[y_of["c"]]) == 1
+    assert len(colours[y_of["a"]]) > 5                       # a continuous colour scale
+
+
+def test_summary_single_split_has_no_intervals_or_p_values(reg_tt):
+    from matplotlib.container import ErrorbarContainer
+    fig_axes = make_figures(reg_tt, plot_type="summary")["summary"]
+    assert all(ptext == "n/a" for _, ptext in _rows(fig_axes).values())
+    bars = fig_axes[1]["bars"]
+    assert not any(isinstance(c, ErrorbarContainer) for c in bars.containers)
+    assert "single train-test split" in fig_axes[1]["frame"].get_title()
+
+
+def test_summary_with_labels_texts_fontsizes_and_format_p(reg_cat):
+    figs = make_figures(
+        reg_cat, plot_type="summary", labels={"a": "Alpha score"},
+        format_p=lambda p: "PP", fontsizes={"annotation": 6},
+        texts={"summary": {"title": "My summary", "subtitle": "my note", "xlabel": "importance!"}})
+    fig, axes = figs["summary"]
+    assert axes["frame"].get_title().startswith("My summary")
+    assert "my note" in [t.get_text() for t in axes["frame"].texts]
+    assert axes["bars"].get_xlabel() == "importance!"
+    names = [t.get_text() for t in axes["labels"].texts]
+    assert "Alpha score" in names and "a" not in names
+    ptexts = [t.get_text() for t in axes["labels"].texts if t.get_text().startswith("PP")]
+    assert len(ptexts) == 3
+    assert all(t.get_fontsize() == 6 for t in axes["labels"].texts)
+    assert "summary" in figs                                  # keys keep original names
+
+
+def test_summary_class_figures(clf, multi_inter):
+    binary = make_figures(clf, plot_type="summary")
+    assert set(binary) == {"summary:class_1"}                  # the positive class only
+    axes = binary["summary:class_1"][1]
+    assert "log-odds" in axes["bars"].get_xlabel()
+    assert "(class: 1)" in axes["frame"].get_title()
+    multi = make_figures(multi_inter, plot_type="summary")
+    assert set(multi) == {"summary:class_0", "summary:class_1", "summary:class_2"}
+    only = make_figures(multi_inter, plot_type="summary", classes=[2],
+                        plot_kwargs={"summary": {"panels": ["bars", "partner"]}})
+    assert set(only) == {"summary:class_2"}
+    assert "(class: 2)" in only["summary:class_2"][1]["frame"].get_title()
+    assert only["summary:class_2"][1]["partner"].texts
+
+
+def test_summary_figsize_and_save(reg_cat, tmp_path):
+    figs = make_figures(reg_cat, plot_type="summary", figsize={"summary": (9, 4)},
+                        output_dir=tmp_path, fig_format=["png", "svg"])
+    assert tuple(figs["summary"][0].get_size_inches()) == (9, 4)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["summary.png", "summary.svg"]
+
+
+def test_summary_colour_scheme_can_be_changed(reg_cat):
+    from matplotlib.colors import to_hex, to_rgba
+    figs = make_figures(reg_cat, plot_type="summary", plot_kwargs={"summary": {
+        "colors": {"significant": "#ff0000", "not_significant": "#00ff00",
+                   "null": "#0000ff", "categorical": "#ffff00", "stripe": "#eeeeee",
+                   "text": "#123456", "muted": "#abcdef"}}})
+    axes = figs["summary"][1]
+    es = reg_cat.effect_sizes_.sort_values("effect", ascending=False).reset_index(drop=True)
+    y_of = {f: len(es) - 1 - i for i, f in enumerate(es["feature"])}
+    # bars: significant vs. not, by the p value of the table
+    bars = {round(r.get_y() + r.get_height() / 2): to_hex(r.get_facecolor())
+            for r in axes["bars"].patches if abs(r.get_height() - 0.55) < 1e-9}
+    for _, r in es.iterrows():
+        assert bars[y_of[r["feature"]]] == ("#ff0000" if r["p_value"] < 0.05 else "#00ff00")
+    # diamonds, categorical points, row shading, text colours
+    from matplotlib.collections import PathCollection
+    diamonds = [c for c in axes["bars"].collections if isinstance(c, PathCollection)]
+    assert all(to_hex(c.get_edgecolor()[0]) == "#0000ff" for c in diamonds)
+    swarm = {round(np.mean(c.get_offsets()[:, 1])): c for c in axes["swarm"].collections
+             if isinstance(c, PathCollection) and len(c.get_offsets()) > 1}
+    assert np.allclose(swarm[y_of["c"]].get_facecolor()[:, :3], to_rgba("#ffff00")[:3])
+    stripes = [r for r in axes["labels"].patches if abs(r.get_height() - 1.0) < 1e-9]
+    assert stripes and all(to_hex(r.get_facecolor()) == "#eeeeee" for r in stripes)
+    name_colours = {t.get_text(): to_hex(t.get_color())
+                    for t in axes["labels"].texts if t.get_fontsize() == 10}
+    for _, r in es.iterrows():
+        assert name_colours[r["feature"]] == ("#123456" if r["p_value"] < 0.05 else "#abcdef")
+
+
+def test_summary_cmap_changes_the_beeswarm_colours(reg_cat):
+    from matplotlib.collections import PathCollection
+
+    def colours(cmap):
+        axes = make_figures(reg_cat, plot_type="summary",
+                            plot_kwargs={"summary": {"cmap": cmap}})["summary"][1]
+        biggest = max((c for c in axes["swarm"].collections if isinstance(c, PathCollection)),
+                      key=lambda c: len(np.unique(np.round(c.get_facecolor(), 3), axis=0)))
+        return np.round(biggest.get_facecolor()[:, :3], 3)
+
+    assert not np.allclose(colours("viridis"), colours("plasma"))

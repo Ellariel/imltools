@@ -454,3 +454,25 @@ def test_multiclass_shap_interactions(data, tmp_path):
         for kind in ('shap_effects', 'shap_values', 'interaction_effects',
                      'dependence:a', 'interaction_values:a:b'):
             assert f'{kind}:class_{label}' in figs
+
+
+def test_zero_weight_check_of_shap_is_skipped(data, monkeypatch):
+    """Some shap versions refuse a model that has a zero-weight node even though no
+    background data is used (the workaround of the original iml authors)."""
+    import ncvgbdt.fitting as fitting
+    from shap.explainers import Tree
+
+    class Strict(Tree):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.model.fully_defined_weighting = False       # as if a node had weight 0
+
+        def __call__(self, *args, **kwargs):
+            if not self.model.fully_defined_weighting:
+                raise RuntimeError("shap refuses a model with a zero-weight node")
+            return super().__call__(*args, **kwargs)
+
+    monkeypatch.setattr(fitting, "TreeExplainer", Strict)
+    model = NCVGBDTRegressor(x_con_names=["a", "b"], shap_interactions=False,
+                             **FAST).fit(data, "y", groups="pid")
+    assert len(model.explanations_) == 5

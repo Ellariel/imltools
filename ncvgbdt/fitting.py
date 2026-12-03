@@ -30,22 +30,21 @@ Method summary
   1 to 10 repetitions). Searched: column sample per tree (0.5 to 1), extra
   trees (True/False), path smoothing (1 to 1000, log scale). Fixed:
   learning rate 0.01, 100 leaves, 1000 boosting rounds, GOSS sampling.
-* Regression is scored with R2, MAE and MSE; classification with balanced
-  accuracy (inverse-frequency class weights).
+* Regression is scored with R2, MAE, MSE and RMSE; classification with
+  balanced accuracy (inverse-frequency class weights), AUC, log loss, Brier
+  score, MCC, kappa, macro F1 and pseudo R2 values.
 * Every outer fold is repeated with shuffled training targets
   (permutation baseline, see README).
 * SHAP values (tree explainer, optionally with interaction values) are
   computed on a subsample of each outer test fold.
 """
 
-import os
 import warnings
 from collections import Counter
 from time import time
 
 import numpy as np
 import pandas as pd
-import sklearn
 from lightgbm import LGBMClassifier
 from lightgbm import LGBMRegressor
 from scipy.stats import loguniform
@@ -316,28 +315,6 @@ class RepeatedGroupKFold(_RepeatedSplits):
 #################################################
 
 
-def create_dir(path):
-    """
-    Create specified directory if not existing.
-
-    Parameters
-    ----------
-    path : string
-        Path to to check to be created.
-
-    Returns
-    -------
-    None.
-    """
-
-    # Create dir of not existing ----------------------------------------------
-    # Check if dir exists
-    os.makedirs(path, exist_ok=True)
-
-    # Return None -------------------------------------------------------------
-    return
-
-
 def get_seed(task, offset=0, default=None):
     """
     Derive a random seed from the task seed.
@@ -397,11 +374,9 @@ def make_target_encoder(task):
     """
     Target encoder for the multi-category predictors.
 
-    Uses 5-fold cross-fitting with shuffling, seeded by ``task['SEED']``. From
-    scikit-learn 1.9 on, shuffling and seed are given to the encoder as a
-    splitter object (``shuffle`` and ``random_state`` are deprecated there);
-    older versions only accept the number of folds plus those two arguments.
-    Both give the same folds.
+    Uses 5-fold cross-fitting with shuffling, seeded by ``task['SEED']``; the
+    shuffling and the seed are given to the encoder as a splitter object
+    (scikit-learn 1.9 deprecates its ``shuffle`` and ``random_state``).
     """
     objective = task["OBJECTIVE"]
     kwargs = dict(
@@ -409,14 +384,10 @@ def make_target_encoder(task):
         target_type=get_te_target_type(objective),
         smooth="auto",
     )
-    seed = get_seed(task)
-    version = tuple(int(v) for v in sklearn.__version__.split(".")[:2])
-    if version >= (1, 9):
-        splitter = StratifiedKFold if objective != "regression" else KFold
-        return TargetEncoder(
-            cv=splitter(n_splits=5, shuffle=True, random_state=seed), **kwargs
-        )
-    return TargetEncoder(cv=5, shuffle=True, random_state=seed, **kwargs)
+    splitter = StratifiedKFold if objective != "regression" else KFold
+    return TargetEncoder(
+        cv=splitter(n_splits=5, shuffle=True, random_state=get_seed(task)), **kwargs
+    )
 
 
 def prepare(task):
@@ -704,8 +675,6 @@ def print_tune_summary(task, i_cv, n_splits, hp_params, hp_score):
 
     # Print analysis name
     print("Analysis: " + task["ANALYSIS_NAME"])
-    # Print data set
-    # print('Dataset: '+task['PATH_TO_DATA'])
     # Cross-validation --------------------------------------------------------
     if task["TYPE"] == "CV":
         # Regression
@@ -1291,6 +1260,12 @@ def get_explainations(task, pipe, x_trn, x_tst, max_samples="task"):
         feature_names=None,
         approximate=False,
     )
+    # Without background data shap takes the node weights from the model. Some
+    # shap versions refuse a model if any node has zero weight, although that
+    # check is meant for a given background data set (the workaround described
+    # by the original iml authors, applied here without editing shap's source).
+    if getattr(explainer.model, "fully_defined_weighting", True) is False:
+        explainer.model.fully_defined_weighting = True
     # Get explainations with interactions
     if task["SHAP_INTERACTIONS"]:
         # Get shap values
@@ -1924,7 +1899,7 @@ def cross_validation(task, g, x, y, on_fold=None, done=None):
         # Save loop start time
         t_start = time()
         # Split data
-        g_trn, g_tst = split_data(g, i_trn, i_tst)
+        g_trn, _ = split_data(g, i_trn, i_tst)
         y_trn, y_tst = split_data(y, i_trn, i_tst)
         x_trn, x_tst = split_data(x, i_trn, i_tst)
         # Tune, score, explain
@@ -2023,7 +1998,7 @@ def train_test_split(task, g, x, y, i_tst, on_fold=None, done=None):
     t_start = time()
     # Split data
     i_trn = np.setdiff1d(np.arange(len(g)), i_tst)
-    g_trn, g_tst = split_data(g, i_trn, i_tst)
+    g_trn, _ = split_data(g, i_trn, i_tst)
     y_trn, y_tst = split_data(y, i_trn, i_tst)
     x_trn, x_tst = split_data(x, i_trn, i_tst)
     # Tune, score, explain
